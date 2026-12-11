@@ -1,0 +1,537 @@
+name: Rakit APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Tulis kode aplikasi
+        run: |
+          rm -rf app settings.gradle* build.gradle* gradle.properties
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'SELESAI'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'id.kamera.stabil'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'id.kamera.stabil'
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 2
+                  versionName '2.0'
+              }
+          }
+          SELESAI
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'SELESAI'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+              <application android:label="Kamera Stabil"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SELESAI
+          mkdir -p "$(dirname 'app/src/main/java/id/kamera/stabil/MainActivity.java')"
+          cat > 'app/src/main/java/id/kamera/stabil/MainActivity.java' <<'SELESAI'
+          package id.kamera.stabil;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.media.MediaRecorder;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.view.Gravity;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+          import java.io.File;
+
+          public class MainActivity extends Activity implements SurfaceHolder.Callback {
+              private Button recordButton, stabButton;
+              private SurfaceHolder holder;
+              private Stabilizer engine;
+              private MediaRecorder recorder;
+              private ParcelFileDescriptor descriptor;
+              private Uri uri;
+              private File file;
+              private boolean stabilOn = true;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.BLACK);
+                  int width = getResources().getDisplayMetrics().widthPixels;
+                  SurfaceView view = new SurfaceView(this);
+                  view.getHolder().addCallback(this);
+                  root.addView(view, new FrameLayout.LayoutParams(width, width * 16 / 9, Gravity.CENTER));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  recordButton = new Button(this);
+                  recordButton.setText("REKAM");
+                  recordButton.setOnClickListener(v -> { if (recorder == null) startRecording(); else stopRecording(); });
+                  stabButton = new Button(this);
+                  stabButton.setText("STABIL: ON");
+                  stabButton.setOnClickListener(v -> {
+                      stabilOn = !stabilOn;
+                      stabButton.setText(stabilOn ? "STABIL: ON" : "STABIL: OFF");
+                      if (engine != null) engine.setStabil(stabilOn);
+                  });
+                  bar.addView(recordButton);
+                  bar.addView(stabButton);
+                  FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                  place.bottomMargin = 60;
+                  root.addView(bar, place);
+                  setContentView(root);
+
+                  if (!granted(Manifest.permission.CAMERA)) {
+                      requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
+                              Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+                  }
+              }
+
+              private boolean granted(String p) {
+                  return checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void toast(String text) {
+                  Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+                  startEngine();
+              }
+
+              @Override public void surfaceCreated(SurfaceHolder h) { holder = h; startEngine(); }
+              @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int height) { }
+              @Override public void surfaceDestroyed(SurfaceHolder h) {
+                  stopRecording();
+                  if (engine != null) engine.release();
+                  engine = null;
+                  holder = null;
+              }
+
+              private void startEngine() {
+                  if (engine != null || holder == null || !granted(Manifest.permission.CAMERA)) return;
+                  engine = new Stabilizer(this, holder.getSurface(),
+                          message -> runOnUiThread(() -> toast(message)));
+                  engine.setStabil(stabilOn);
+              }
+
+              @Override
+              protected void onPause() {
+                  stopRecording();
+                  super.onPause();
+              }
+
+              private void startRecording() {
+                  if (engine == null) return;
+                  if (!granted(Manifest.permission.RECORD_AUDIO)) { toast("Izinkan mikrofon di pengaturan aplikasi"); return; }
+                  try {
+                      String name = "stabil-" + System.currentTimeMillis() + ".mp4";
+                      recorder = new MediaRecorder();
+                      recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
+                      recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                      recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                      recorder.setAudioSamplingRate(44100);
+                      recorder.setAudioEncodingBitRate(128000);
+                      recorder.setVideoSize(720, 1280);
+                      recorder.setVideoFrameRate(30);
+                      recorder.setVideoEncodingBitRate(8000000);
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                          values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                          values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/KameraStabil");
+                          uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                          descriptor = getContentResolver().openFileDescriptor(uri, "w");
+                          recorder.setOutputFile(descriptor.getFileDescriptor());
+                      } else {
+                          File folder = new File(Environment.getExternalStoragePublicDirectory(
+                                  Environment.DIRECTORY_MOVIES), "KameraStabil");
+                          folder.mkdirs();
+                          file = new File(folder, name);
+                          recorder.setOutputFile(file.getAbsolutePath());
+                      }
+                      recorder.prepare();
+                      engine.setRecordSurface(recorder.getSurface());
+                      recorder.start();
+                      recordButton.setText("STOP");
+                  } catch (Exception e) {
+                      toast("Gagal merekam: " + e.getMessage());
+                      closeRecorder();
+                  }
+              }
+
+              private void stopRecording() {
+                  if (recorder == null) return;
+                  if (engine != null) engine.setRecordSurface(null);
+                  try {
+                      recorder.stop();
+                      if (file != null) MediaScannerConnection.scanFile(this, new String[]{file.getAbsolutePath()}, null, null);
+                      toast("Tersimpan di galeri");
+                  } catch (RuntimeException e) {
+                      toast("Rekaman terlalu pendek atau gagal");
+                  }
+                  closeRecorder();
+              }
+
+              private void closeRecorder() {
+                  if (engine != null) engine.setRecordSurface(null);
+                  if (recorder != null) recorder.release();
+                  recorder = null;
+                  try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) { }
+                  descriptor = null;
+                  file = null;
+                  recordButton.setText("REKAM");
+              }
+          }
+          SELESAI
+          mkdir -p "$(dirname 'app/src/main/java/id/kamera/stabil/Stabilizer.java')"
+          cat > 'app/src/main/java/id/kamera/stabil/Stabilizer.java' <<'SELESAI'
+          package id.kamera.stabil;
+
+          import android.annotation.SuppressLint;
+          import android.content.Context;
+          import android.graphics.SurfaceTexture;
+          import android.hardware.camera2.CameraCaptureSession;
+          import android.hardware.camera2.CameraDevice;
+          import android.hardware.camera2.CameraManager;
+          import android.hardware.camera2.CameraMetadata;
+          import android.hardware.camera2.CaptureRequest;
+          import android.opengl.EGL14;
+          import android.opengl.EGLConfig;
+          import android.opengl.EGLContext;
+          import android.opengl.EGLDisplay;
+          import android.opengl.EGLExt;
+          import android.opengl.EGLSurface;
+          import android.opengl.GLES11Ext;
+          import android.opengl.GLES20;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.view.Surface;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.FloatBuffer;
+          import java.util.Collections;
+          import java.util.concurrent.CountDownLatch;
+
+          /** Kamera -> OpenGL -> geser gambar melawan getaran -> layar dan perekam. */
+          class Stabilizer {
+              interface Listener { void onError(String message); }
+
+              private static final int W = 90, H = 160, R = 8;   // ukuran analisis dan jarak cari
+              private static final float MARGIN = 0.10f;          // tepi yang dipotong
+              private static final float SMOOTH = 0.08f;          // makin kecil makin tenang
+
+              private final Context context;
+              private final Listener listener;
+              private final HandlerThread thread = new HandlerThread("stabil");
+              private final Handler handler;
+
+              private EGLDisplay display;
+              private EGLContext egl;
+              private EGLConfig config;
+              private EGLSurface screen, record = EGL14.EGL_NO_SURFACE;
+              private int program, texture, framebuffer, target;
+              private int aPos, uMatrix, uScale, uOffset;
+              private SurfaceTexture surfaceTexture;
+              private Surface cameraSurface;
+              private CameraDevice camera;
+              private final float[] matrix = new float[16];
+              private final FloatBuffer quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer();
+              private final ByteBuffer pixels = ByteBuffer.allocateDirect(W * H * 4).order(ByteOrder.nativeOrder());
+              private int[] previous, current = new int[W * H];
+              private float pathX, pathY, smoothX, smoothY, offsetX, offsetY;
+              private boolean stabil = true, released;
+
+              Stabilizer(Context context, Surface output, Listener listener) {
+                  this.context = context;
+                  this.listener = listener;
+                  thread.start();
+                  handler = new Handler(thread.getLooper());
+                  handler.post(() -> {
+                      try {
+                          setupGl(output);
+                          openCamera();
+                      } catch (Exception e) {
+                          listener.onError("Gagal memulai kamera: " + e.getMessage());
+                      }
+                  });
+              }
+
+              void setStabil(boolean on) {
+                  handler.post(() -> {
+                      stabil = on;
+                      pathX = pathY = smoothX = smoothY = offsetX = offsetY = 0;
+                      previous = null;
+                  });
+              }
+
+              /** Menunggu sampai thread GL selesai, supaya perekam aman dihentikan. */
+              void setRecordSurface(Surface surface) {
+                  runAndWait(() -> {
+                      EGL14.eglMakeCurrent(display, screen, screen, egl);
+                      if (record != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, record);
+                      record = EGL14.EGL_NO_SURFACE;
+                      if (surface != null) record = createSurface(surface);
+                  });
+              }
+
+              void release() {
+                  runAndWait(() -> {
+                      released = true;
+                      if (camera != null) camera.close();
+                      if (surfaceTexture != null) surfaceTexture.release();
+                      if (cameraSurface != null) cameraSurface.release();
+                      if (display != null) {
+                          EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                          if (screen != null) EGL14.eglDestroySurface(display, screen);
+                          EGL14.eglDestroyContext(display, egl);
+                          EGL14.eglTerminate(display);
+                      }
+                  });
+                  thread.quitSafely();
+              }
+
+              private void runAndWait(Runnable task) {
+                  CountDownLatch done = new CountDownLatch(1);
+                  handler.post(() -> {
+                      try { task.run(); } finally { done.countDown(); }
+                  });
+                  try { done.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+              }
+
+              private EGLSurface createSurface(Surface surface) {
+                  return EGL14.eglCreateWindowSurface(display, config, surface, new int[]{EGL14.EGL_NONE}, 0);
+              }
+
+              private static int shader(int type, String source) {
+                  int id = GLES20.glCreateShader(type);
+                  GLES20.glShaderSource(id, source);
+                  GLES20.glCompileShader(id);
+                  return id;
+              }
+
+              private void setupGl(Surface output) {
+                  display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+                  int[] version = new int[2];
+                  EGL14.eglInitialize(display, version, 0, version, 1);
+                  int[] wanted = {EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+                          EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                          0x3142 /* EGL_RECORDABLE_ANDROID */, 1, EGL14.EGL_NONE};
+                  EGLConfig[] configs = new EGLConfig[1];
+                  EGL14.eglChooseConfig(display, wanted, 0, configs, 0, 1, new int[1], 0);
+                  config = configs[0];
+                  egl = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
+                          new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+                  screen = createSurface(output);
+                  EGL14.eglMakeCurrent(display, screen, screen, egl);
+
+                  program = GLES20.glCreateProgram();
+                  GLES20.glAttachShader(program, shader(GLES20.GL_VERTEX_SHADER,
+                          "attribute vec2 aPos; uniform mat4 uMatrix; uniform float uScale; uniform vec2 uOffset;"
+                        + "varying vec2 vTex;"
+                        + "void main() { gl_Position = vec4(aPos, 0.0, 1.0);"
+                        + " vec2 t = aPos * 0.5 * uScale + 0.5 + uOffset;"
+                        + " vTex = (uMatrix * vec4(t, 0.0, 1.0)).xy; }"));
+                  GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER,
+                          "#extension GL_OES_EGL_image_external : require\n"
+                        + "precision mediump float; varying vec2 vTex; uniform samplerExternalOES uTex;"
+                        + "void main() { gl_FragColor = texture2D(uTex, vTex); }"));
+                  GLES20.glLinkProgram(program);
+                  aPos = GLES20.glGetAttribLocation(program, "aPos");
+                  uMatrix = GLES20.glGetUniformLocation(program, "uMatrix");
+                  uScale = GLES20.glGetUniformLocation(program, "uScale");
+                  uOffset = GLES20.glGetUniformLocation(program, "uOffset");
+                  quad.put(new float[]{-1, -1, 1, -1, -1, 1, 1, 1}).position(0);
+
+                  int[] ids = new int[1];
+                  GLES20.glGenTextures(1, ids, 0);
+                  texture = ids[0];
+                  GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture);
+                  GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                  GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                  GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                  GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+
+                  GLES20.glGenTextures(1, ids, 0);
+                  target = ids[0];
+                  GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target);
+                  GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, W, H, 0,
+                          GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+                  GLES20.glGenFramebuffers(1, ids, 0);
+                  framebuffer = ids[0];
+                  GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer);
+                  GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                          GLES20.GL_TEXTURE_2D, target, 0);
+
+                  surfaceTexture = new SurfaceTexture(texture);
+                  surfaceTexture.setDefaultBufferSize(1280, 720);
+                  surfaceTexture.setOnFrameAvailableListener(s -> handler.post(this::drawFrame));
+                  cameraSurface = new Surface(surfaceTexture);
+              }
+
+              @SuppressLint("MissingPermission")
+              private void openCamera() throws Exception {
+                  CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                  manager.openCamera("0", new CameraDevice.StateCallback() {
+                      @Override public void onOpened(CameraDevice device) {
+                          if (released) { device.close(); return; }
+                          camera = device;
+                          startPreview();
+                      }
+                      @Override public void onDisconnected(CameraDevice device) { device.close(); }
+                      @Override public void onError(CameraDevice device, int error) {
+                          device.close();
+                          listener.onError("Kamera error " + error);
+                      }
+                  }, handler);
+              }
+
+              private void startPreview() {
+                  try {
+                      final CaptureRequest.Builder request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                      request.addTarget(cameraSurface);
+                      request.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                      camera.createCaptureSession(Collections.singletonList(cameraSurface),
+                              new CameraCaptureSession.StateCallback() {
+                                  @Override public void onConfigured(CameraCaptureSession session) {
+                                      if (released) return;
+                                      try {
+                                          session.setRepeatingRequest(request.build(), null, handler);
+                                      } catch (Exception e) {
+                                          listener.onError("Pratinjau gagal: " + e.getMessage());
+                                      }
+                                  }
+                                  @Override public void onConfigureFailed(CameraCaptureSession session) {
+                                      listener.onError("Kamera tidak bisa dikonfigurasi");
+                                  }
+                              }, handler);
+                  } catch (Exception e) {
+                      listener.onError("Pratinjau gagal: " + e.getMessage());
+                  }
+              }
+
+              private void draw(int width, int height, float scale, float x, float y) {
+                  GLES20.glViewport(0, 0, width, height);
+                  GLES20.glUseProgram(program);
+                  GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                  GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture);
+                  GLES20.glUniformMatrix4fv(uMatrix, 1, false, matrix, 0);
+                  GLES20.glUniform1f(uScale, scale);
+                  GLES20.glUniform2f(uOffset, x, y);
+                  GLES20.glEnableVertexAttribArray(aPos);
+                  GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quad);
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+              }
+
+              private void drawFrame() {
+                  if (released) return;
+                  EGL14.eglMakeCurrent(display, screen, screen, egl);
+                  surfaceTexture.updateTexImage();
+                  surfaceTexture.getTransformMatrix(matrix);
+
+                  if (stabil) measure();
+
+                  float scale = 1 - 2 * MARGIN;
+                  GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+                  int[] size = new int[2];
+                  EGL14.eglQuerySurface(display, screen, EGL14.EGL_WIDTH, size, 0);
+                  EGL14.eglQuerySurface(display, screen, EGL14.EGL_HEIGHT, size, 1);
+                  draw(size[0], size[1], scale, offsetX, offsetY);
+                  EGL14.eglSwapBuffers(display, screen);
+
+                  if (record != EGL14.EGL_NO_SURFACE) {
+                      EGL14.eglMakeCurrent(display, record, record, egl);
+                      draw(720, 1280, scale, offsetX, offsetY);
+                      EGLExt.eglPresentationTimeANDROID(display, record, System.nanoTime());
+                      EGL14.eglSwapBuffers(display, record);
+                  }
+              }
+
+              private void measure() {
+                  GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer);
+                  draw(W, H, 1, 0, 0);
+                  pixels.position(0);
+                  GLES20.glReadPixels(0, 0, W, H, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+                  for (int i = 0; i < W * H; i++) {
+                      current[i] = ((pixels.get(i * 4) & 255) + 2 * (pixels.get(i * 4 + 1) & 255)
+                              + (pixels.get(i * 4 + 2) & 255)) >> 2;
+                  }
+                  if (previous != null) {
+                      int best = Integer.MAX_VALUE, bx = 0, by = 0;
+                      for (int dy = -R; dy <= R; dy++) {
+                          for (int dx = -R; dx <= R; dx++) {
+                              int error = (Math.abs(dx) + Math.abs(dy)) * 20;
+                              for (int y = R; y < H - R && error < best; y += 3) {
+                                  for (int x = R; x < W - R; x += 3) {
+                                      error += Math.abs(previous[y * W + x] - current[(y + dy) * W + x + dx]);
+                                  }
+                              }
+                              if (error < best) { best = error; bx = dx; by = dy; }
+                          }
+                      }
+                      pathX += bx / (float) W;
+                      pathY += by / (float) H;
+                      smoothX += (pathX - smoothX) * SMOOTH;
+                      smoothY += (pathY - smoothY) * SMOOTH;
+                      offsetX = Math.max(-MARGIN, Math.min(MARGIN, pathX - smoothX));
+                      offsetY = Math.max(-MARGIN, Math.min(MARGIN, pathY - smoothY));
+                      smoothX = pathX - offsetX;
+                      smoothY = pathY - offsetY;
+                  }
+                  int[] free = previous != null ? previous : new int[W * H];
+                  previous = current;
+                  current = free;
+              }
+          }
+          SELESAI
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'SELESAI'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          SELESAI
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'SELESAI'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          SELESAI
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kamera-stabil-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
